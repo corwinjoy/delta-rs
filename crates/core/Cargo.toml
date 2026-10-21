@@ -97,7 +97,6 @@ pin-project-lite = "^0.2.7"
 tracing = { workspace = true }
 rand = "0.10"
 sqlparser = "0.64"
-base64 = { version = "0.22", optional = true }
 humantime = { version = "2.1.0", optional = true }
 validator = { version = "0.21", features = ["derive"] }
 
@@ -129,7 +128,7 @@ datafusion = [
 ]
 datafusion-ext = ["datafusion"]
 # Parquet Modular Encryption for tables configured with `delta.encryption.*` properties
-encryption = ["parquet/encryption", "datafusion?/parquet_encryption", "dep:base64"]
+encryption = ["parquet/encryption", "datafusion?/parquet_encryption"]
 json = ["parquet/json"]
 python = []
 native-tls = ["delta_kernel_default_engine/native-tls"]
