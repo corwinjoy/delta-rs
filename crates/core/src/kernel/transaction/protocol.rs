@@ -1244,6 +1244,21 @@ mod tests {
         }
     }
 
+    /// A metadata commit with no `delta.encryption.*` property on either side is not an
+    /// encryption change, so nothing about it is checked or reported as one.
+    #[test]
+    fn plaintext_metadata_skips_the_encryption_check() {
+        let metadata: Metadata = serde_json::from_value(serde_json::json!({
+            "id": "id",
+            "format": { "provider": "parquet", "options": {} },
+            "schemaString": "not a schema",
+            "partitionColumns": [],
+            "configuration": {},
+        }))
+        .unwrap();
+        check_encryption_change(Some(&HashMap::new()), &metadata, &set_properties()).unwrap();
+    }
+
     /// A build that cannot write encrypted files refuses data files under an encrypted
     /// configuration however the commit is labelled, including the commit that creates
     /// the table, which has no snapshot; that commit's configuration is validated too.
