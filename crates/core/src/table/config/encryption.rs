@@ -10,7 +10,6 @@ use delta_kernel::table_properties::{EncryptionColumnKey, TableProperties};
 
 use super::TableProperty;
 use crate::errors::{DeltaResult, DeltaTableError};
-use crate::kernel::arrow::engine_ext::physical_column_name;
 
 /// Prefix shared by all encryption table properties.
 pub const ENCRYPTION_PROP_PREFIX: &str = "delta.encryption.";
@@ -51,6 +50,35 @@ fn physical_path_exists(schema: &StructType, path: &[String], mode: ColumnMappin
         };
     }
     !path.is_empty()
+}
+
+/// Resolve `path` through `schema`, matching each part case-insensitively as Delta column
+/// names are: against display names, or against physical names when `by_physical`. Returns
+/// the physical path in the schema's own spelling.
+fn resolve_path(
+    schema: &StructType,
+    path: &[String],
+    mode: ColumnMappingMode,
+    by_physical: bool,
+) -> Option<ColumnName> {
+    let mut fields = Some(schema);
+    let mut physical = Vec::with_capacity(path.len());
+    for part in path {
+        let field = fields?.fields().find(|f| {
+            let name = if by_physical {
+                f.physical_name(mode)
+            } else {
+                f.name()
+            };
+            name.eq_ignore_ascii_case(part)
+        })?;
+        physical.push(field.physical_name(mode).to_string());
+        fields = match field.data_type() {
+            DataType::Struct(inner) => Some(inner.as_ref()),
+            _ => None,
+        };
+    }
+    (!path.is_empty()).then(|| ColumnName::new(physical))
 }
 
 /// Whether one column path is the other or an ancestor of it.
@@ -256,8 +284,10 @@ impl EncryptionConfig {
 
     /// Drop from [`column_keys`](Self::column_keys) the columns that are no longer in
     /// `schema`, as the RFC's schema-change rule requires when a column is removed; names
-    /// are physical. Removing the last keyed column is an error: an empty `column_keys`
-    /// means uniform encryption, which would silently encrypt every column.
+    /// are physical, matched case-insensitively, and the kept ones take the schema's
+    /// spelling, so re-casing a column does not drop it. Removing the last keyed column is
+    /// an error: an empty `column_keys` means uniform encryption, which would silently
+    /// encrypt every column.
     pub fn without_columns_missing_from(
         mut self,
         schema: &StructType,
@@ -267,8 +297,11 @@ impl EncryptionConfig {
             return Ok(self);
         }
         for key in &mut self.column_keys {
-            key.columns
-                .retain(|column| physical_path_exists(schema, column.path(), column_mapping_mode));
+            key.columns = key
+                .columns
+                .iter()
+                .filter_map(|column| resolve_path(schema, column.path(), column_mapping_mode, true))
+                .collect();
         }
         self.column_keys.retain(|key| !key.columns.is_empty());
         if self.column_keys.is_empty() {
@@ -284,7 +317,8 @@ impl EncryptionConfig {
     /// Refuse a `delta.dataSkippingStatsColumns` that names an encrypted column: the Delta
     /// log is plaintext, so the RFC forbids their statistics in it. The writer leaves them
     /// out regardless; this turns the conflict into an error. Stats columns are display
-    /// names, resolved to physical names; unknown ones are left to the stats validation.
+    /// names, resolved case-insensitively to physical names; unknown ones are left to the
+    /// stats validation.
     /// Partition columns are never in a data file, hence never encrypted.
     pub fn validate_stats_columns(
         &self,
@@ -304,14 +338,15 @@ impl EncryptionConfig {
         let stats_columns = ColumnName::parse_column_name_list(value)
             .map_err(|e| invalid_encryption_config(format!("'{stats_prop}' is malformed: {e}")))?;
         for display in stats_columns {
-            if display
-                .path()
-                .first()
-                .is_some_and(|top_level| partition_columns.contains(top_level))
-            {
+            if display.path().first().is_some_and(|top_level| {
+                partition_columns
+                    .iter()
+                    .any(|partition| partition.eq_ignore_ascii_case(top_level))
+            }) {
                 continue;
             }
-            let Some(physical) = physical_column_name(schema, &display, column_mapping_mode) else {
+            let Some(physical) = resolve_path(schema, display.path(), column_mapping_mode, false)
+            else {
                 continue;
             };
             if self.column_keys.is_empty() {
@@ -366,19 +401,17 @@ impl EncryptionConfig {
 
     /// Rewrite [`column_keys`](Self::column_keys) from display names to the physical names
     /// the RFC stores, for comparing a configuration a user resends against the stored one.
-    /// A name that is already physical is kept. CREATE TABLE does this through kernel.
+    /// Display names match case-insensitively, as at CREATE TABLE; a name that is already
+    /// physical is kept. CREATE TABLE does this through kernel.
     pub fn with_physical_column_names(
         mut self,
         schema: &StructType,
         column_mapping_mode: ColumnMappingMode,
     ) -> DeltaResult<Self> {
-        if column_mapping_mode == ColumnMappingMode::None {
-            return Ok(self);
-        }
         for key in &mut self.column_keys {
             for column in &mut key.columns {
                 let is_physical = physical_path_exists(schema, column.path(), column_mapping_mode);
-                match physical_column_name(schema, column, column_mapping_mode) {
+                match resolve_path(schema, column.path(), column_mapping_mode, false) {
                     // A display name that is also another field's physical name.
                     Some(physical) if is_physical && physical != *column => {
                         return Err(invalid_encryption_config(format!(
@@ -696,6 +729,30 @@ mod tests {
         assert!(err.contains("partition column"), "{err}");
     }
 
+    /// Column names match case-insensitively, as kernel matches them at CREATE TABLE:
+    /// a resent name in another case is the same column, and a schema change that only
+    /// re-cases a column keeps it encrypted under the schema's spelling.
+    #[test]
+    fn column_names_match_case_insensitively() {
+        let resent = config_with_column_keys("pii:SSN,Address.Street")
+            .with_physical_column_names(&schema(), ColumnMappingMode::None)
+            .unwrap();
+        assert_eq!(resent.column_keys_property(), "pii:address.street,ssn");
+
+        let recased = StructType::try_new(schema().fields().map(|field| {
+            if field.name() == "ssn" {
+                StructField::nullable("SSN", DataType::STRING)
+            } else {
+                field.clone()
+            }
+        }))
+        .unwrap();
+        let kept = config_with_column_keys("pii:ssn,id")
+            .without_columns_missing_from(&recased, ColumnMappingMode::None)
+            .unwrap();
+        assert_eq!(kept.column_keys_property(), "pii:SSN,id");
+    }
+
     /// Hand-built commits skip kernel's CREATE TABLE rules, so the stored-config check
     /// refuses a column listed twice or under its ancestor too.
     #[test]
@@ -752,6 +809,18 @@ mod tests {
     /// encryption.
     #[test]
     fn validate_stats_columns_rejects_encrypted_columns() {
+        // Delta column names are case-insensitive.
+        let err = config_with_column_keys("pii:ssn")
+            .validate_stats_columns(
+                &props_with(&[("delta.dataSkippingStatsColumns", "SSN")]),
+                &schema(),
+                &[],
+                ColumnMappingMode::None,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("encrypted with key"), "{err}");
+
         let stats = |cols: &str| props_with(&[("delta.dataSkippingStatsColumns", cols)]);
         let mode = ColumnMappingMode::None;
         let enc = config_with_column_keys("pii:ssn;geo:address.city");
