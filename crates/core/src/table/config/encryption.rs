@@ -173,13 +173,12 @@ impl EncryptionConfig {
     /// [Parquet specification]: https://parquet.apache.org/docs/file-format/data-pages/encryption/
     pub fn try_from_properties(properties: &TableProperties) -> DeltaResult<Option<Self>> {
         // Kernel leaves a known key whose value does not parse in `unknown_properties`.
-        if let Some(key) = ENCRYPTION_PROPS
+        if let Some((key, value)) = ENCRYPTION_PROPS
             .iter()
-            .find(|key| properties.unknown_properties.contains_key(**key))
+            .find_map(|key| Some((key, properties.unknown_properties.get(*key)?)))
         {
             return Err(invalid_encryption_config(format!(
-                "'{key}' has an invalid value: '{}'",
-                properties.unknown_properties[*key]
+                "'{key}' has an invalid value: '{value}'"
             )));
         }
         let unknown_set = properties
