@@ -611,6 +611,26 @@ mod tests {
 
     use super::*;
 
+    /// The up-front check is for encryption only: other features this build cannot write
+    /// are left to the kernel transaction behind the commit.
+    #[tokio::test]
+    async fn test_for_blind_appends_refuses_only_encryption() {
+        use crate::kernel::transaction::PROTOCOL;
+        use crate::table::BlindDeltaTable;
+
+        let table = CreateBuilder::new()
+            .with_location("memory:///")
+            .with_columns(get_delta_schema().fields().cloned())
+            .with_configuration([("delta.minWriterVersion", Some("6"))])
+            .await
+            .unwrap();
+        let blind = BlindDeltaTable::try_new_with_log_store(table.log_store())
+            .await
+            .unwrap();
+        assert!(PROTOCOL.can_write_to_protocol(blind.protocol()).is_err());
+        RecordBatchWriter::for_blind_appends(&blind).unwrap();
+    }
+
     #[test]
     fn test_conform_to_schema_null_fills_missing_columns() {
         use arrow_array::Int32Array;

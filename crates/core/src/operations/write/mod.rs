@@ -1013,6 +1013,20 @@ mod tests {
         assert!(objects.is_empty(), "{objects:?}");
     }
 
+    /// The first-write check is for encryption only: a protocol with another writer
+    /// feature this build lacks is created as before.
+    #[tokio::test]
+    async fn test_first_write_refuses_only_encryption() {
+        let table = DeltaTable::new_in_memory()
+            .write(vec![get_record_batch(None, false)])
+            .with_configuration([("delta.minWriterVersion", Some("6"))])
+            .await
+            .unwrap();
+        let protocol = table.snapshot().unwrap().protocol();
+        assert_eq!(protocol.min_writer_version(), 6);
+        assert!(PROTOCOL.can_write_to_protocol(protocol).is_err());
+    }
+
     #[tokio::test]
     async fn test_write_when_delta_table_is_append_only() {
         let table = setup_table_with_configuration(TableProperty::AppendOnly, Some("true")).await;
