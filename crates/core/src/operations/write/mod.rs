@@ -560,9 +560,9 @@ impl WriteBuilder {
                     unreachable!("CreateBuilder always yields a Create operation")
                 };
                 // A first write creates the table and commits without a snapshot, so
-                // `can_commit` never checks the new protocol: refuse here what this build
-                // cannot write, e.g. encryption, or the new table would hold plaintext files.
-                PROTOCOL.can_write_to_protocol(&protocol)?;
+                // `can_commit` never checks the new protocol: refuse encryption here while
+                // this build cannot write it, before any plaintext file is uploaded.
+                PROTOCOL.check_can_write_encrypted(&protocol)?;
                 Ok((
                     actions,
                     TableConfiguration::try_new(metadata, protocol, location, 0)?,

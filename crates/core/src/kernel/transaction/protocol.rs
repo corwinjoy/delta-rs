@@ -263,6 +263,22 @@ impl ProtocolChecker {
         Ok(())
     }
 
+    /// Refuse `protocol` if it lists `parquetEncryption-dev` while this build cannot write
+    /// encrypted files. For writers that upload before any commit check; every other
+    /// feature is left to the commit.
+    pub fn check_can_write_encrypted(&self, protocol: &Protocol) -> Result<(), TransactionError> {
+        let feature = TableFeature::ParquetEncryptionDev;
+        let lists = |features: Option<HashSet<TableFeature>>| {
+            features.is_some_and(|features| features.contains(&feature))
+        };
+        if !self.writer_features.contains(&feature)
+            && (lists(protocol.reader_features_set()) || lists(protocol.writer_features_set()))
+        {
+            return Err(TransactionError::UnsupportedTableFeatures(vec![feature]));
+        }
+        Ok(())
+    }
+
     /// The encryption checks of [`can_commit`](Self::can_commit) for a commit that creates
     /// the table (version 0), which has no snapshot to check against.
     pub fn can_create(

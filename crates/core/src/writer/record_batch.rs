@@ -157,9 +157,8 @@ impl RecordBatchWriter {
         table: &crate::table::BlindDeltaTable,
     ) -> Result<Self, DeltaTableError> {
         let metadata = table.metadata();
-        // `flush` uploads without a commit check, so refuse before a sink opens.
-        crate::kernel::transaction::PROTOCOL.can_read_from_protocol(table.protocol())?;
-        crate::kernel::transaction::PROTOCOL.can_write_to_protocol(table.protocol())?;
+        // `flush` uploads without a commit check, so refuse encryption before a sink opens.
+        crate::kernel::transaction::PROTOCOL.check_can_write_encrypted(table.protocol())?;
         let arrow_schema: ArrowSchema = (&metadata.parse_schema()?).try_into_arrow()?;
         let arrow_schema_ref = Arc::new(arrow_schema);
         let partition_columns = metadata.partition_columns().to_vec();
