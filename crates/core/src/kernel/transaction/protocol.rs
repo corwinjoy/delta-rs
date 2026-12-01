@@ -564,6 +564,11 @@ fn check_encryption_change(
     let none = HashMap::new();
     let creates_table = old_configuration.is_none();
     let old_configuration = old_configuration.unwrap_or(&none);
+    if !EncryptionConfig::is_configured(old_configuration)
+        && !EncryptionConfig::is_configured(new_configuration)
+    {
+        return Ok(());
+    }
 
     EncryptionConfig::check_known_properties(
         new_configuration
