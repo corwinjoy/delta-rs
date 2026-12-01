@@ -113,7 +113,18 @@ impl EncryptionConfig {
     pub fn try_from_configuration(
         configuration: &HashMap<String, String>,
     ) -> DeltaResult<Option<Self>> {
-        Self::try_from_properties(&TableProperties::from(configuration.iter()))
+        let enc = Self::try_from_properties(&TableProperties::from(configuration.iter()))?;
+        // Kernel skips empty segments, so `;;` parses as no keys, i.e. uniform encryption;
+        // a value that is not blank but names no key is malformed.
+        if let (Some(enc), Some(raw)) = (&enc, configuration.get(ENCRYPTION_COLUMN_KEYS_PROP))
+            && enc.column_keys.is_empty()
+            && !raw.trim().is_empty()
+        {
+            return Err(invalid_encryption_config(format!(
+                "'{ENCRYPTION_COLUMN_KEYS_PROP}' has an invalid value: '{raw}'"
+            )));
+        }
+        Ok(enc)
     }
 
     /// The encryption configuration kernel parsed from a table's properties, validated.
@@ -197,7 +208,8 @@ impl EncryptionConfig {
     }
 
     /// Check [`column_keys`](Self::column_keys), as stored (physical names), against the
-    /// schema: every column must exist and none may be a partition column. CREATE TABLE
+    /// schema: every column must exist, none may be a partition column, and none may be
+    /// listed twice or alongside its ancestor or descendant. CREATE TABLE
     /// applies the RFC's full rule set through kernel; this is the check for commits that
     /// carry an already-stored configuration.
     pub fn validate_columns(
@@ -211,7 +223,18 @@ impl EncryptionConfig {
             .filter_map(|name| schema.field(name))
             .map(|field| field.physical_name(column_mapping_mode))
             .collect();
+        let mut seen: Vec<&ColumnName> = Vec::new();
         for (key_id, column) in self.keyed_columns() {
+            if let Some(other) = seen
+                .iter()
+                .find(|other| paths_overlap(column.path(), other.path()))
+            {
+                return Err(invalid_encryption_config(format!(
+                    "key '{key_id}' lists column '{column}' more than once or alongside its \
+                     ancestor or descendant '{other}'"
+                )));
+            }
+            seen.push(column);
             if !physical_path_exists(schema, column.path(), column_mapping_mode) {
                 return Err(invalid_encryption_config(format!(
                     "key '{key_id}' names column '{column}', which is not in the table"
@@ -354,9 +377,18 @@ impl EncryptionConfig {
         }
         for key in &mut self.column_keys {
             for column in &mut key.columns {
+                let is_physical = physical_path_exists(schema, column.path(), column_mapping_mode);
                 match physical_column_name(schema, column, column_mapping_mode) {
+                    // A display name that is also another field's physical name.
+                    Some(physical) if is_physical && physical != *column => {
+                        return Err(invalid_encryption_config(format!(
+                            "key '{}' names column '{column}', which is both a display name \
+                             and a different field's physical name",
+                            key.key_id
+                        )));
+                    }
                     Some(physical) => *column = physical,
-                    None if physical_path_exists(schema, column.path(), column_mapping_mode) => {}
+                    None if is_physical => {}
                     None => {
                         return Err(invalid_encryption_config(format!(
                             "key '{}' names column '{column}', which is not in the table",
@@ -561,7 +593,7 @@ mod tests {
         ])
         .unwrap_err();
         assert!(err.contains(ENCRYPTION_PLAINTEXT_FOOTER_PROP), "{err}");
-        for value in ["col1,col2", ":col1", "k1:", "k1: , "] {
+        for value in ["col1,col2", ":col1", "k1:", "k1: , ", ";;;"] {
             let err = try_parse(&[
                 (ENCRYPTION_KMS_ID_PROP, "kms"),
                 (ENCRYPTION_FOOTER_KEY_PROP, "fk"),
@@ -662,6 +694,19 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("partition column"), "{err}");
+    }
+
+    /// Hand-built commits skip kernel's CREATE TABLE rules, so the stored-config check
+    /// refuses a column listed twice or under its ancestor too.
+    #[test]
+    fn validate_columns_rejects_overlapping_columns() {
+        for column_keys in ["k1:ssn;k2:ssn", "k1:address;k2:address.street"] {
+            let err = config_with_column_keys(column_keys)
+                .validate_columns(&schema(), &[], ColumnMappingMode::None)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("more than once"), "{column_keys}: {err}");
+        }
     }
 
     /// Reordering, whitespace, an explicit default and a different KMS endpoint are not
