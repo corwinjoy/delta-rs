@@ -202,6 +202,10 @@ impl BlindDeltaTable {
                 .build(engine.as_ref(), committer)
                 .map_err(DeltaTableError::from)?;
 
+            // Files for an encrypted table come from `RecordBatchWriter::for_blind_appends`,
+            // which encrypts them in this build and writes no statistics for encrypted columns.
+            #[cfg(all(feature = "datafusion", feature = "encryption"))]
+            txn.ack_parquet_encryption();
             txn.add_files(Box::new(ArrowEngineData::new(add_files_batch)));
 
             let mut retries = 0;

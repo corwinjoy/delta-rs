@@ -1,6 +1,8 @@
 mod factories;
 /// In-memory log store that isolates every operation, for scope tests.
 pub mod isolating_store;
+#[cfg(all(feature = "datafusion", feature = "encryption"))]
+pub mod kms_encryption;
 
 #[cfg(test)]
 pub(crate) mod catalog_managed;
